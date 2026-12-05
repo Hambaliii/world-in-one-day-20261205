@@ -3,6 +3,7 @@
 
 Stdlib only, no network, no randomness. The image itself is the entry:
 a front-page summary of Saturday 5 December 2026's world news.
+Revised in session S2: JPEG header parsing factored into image_dimensions().
 """
 
 import argparse
@@ -20,32 +21,35 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def jpeg_dimensions(path):
-    """Parse width/height from a JPEG header (SOF0/SOF2), stdlib only."""
-    with open(path, "rb") as f:
-        data = f.read(2)
-        if data != b"\xff\xd8":
-            raise ValueError("not a JPEG (missing SOI marker)")
-        while True:
-            # Skip to the next 0xFF marker byte.
-            byte = f.read(1)
-            while byte == b"\xff":
-                byte = f.read(1)
-            if not byte:
-                raise ValueError("no SOF marker found in JPEG")
-            marker = byte[0]
-            length_bytes = f.read(2)
-            if len(length_bytes) != 2:
-                raise ValueError("truncated JPEG segment length")
-            length = struct.unpack(">H", length_bytes)[0]
-            if marker in (0xC0, 0xC1, 0xC2):  # SOF0, SOF1, SOF2
-                payload = f.read(5)
-                if len(payload) != 5:
-                    raise ValueError("truncated SOF segment")
-                height, width = struct.unpack(">xHH", payload)
-                return width, height
-            # Skip this segment (length includes its own 2 bytes).
-            f.seek(length - 2, os.SEEK_CUR)
+def image_dimensions(data):
+    """Return (width, height) parsed from a JPEG header (SOF0/SOF2).
+
+    Takes the raw file bytes; raises ValueError on an unrecognised header.
+    """
+    if len(data) < 2 or data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG (missing SOI marker)")
+    pos = 2
+    while True:
+        # Skip to the next 0xFF marker byte.
+        while pos < len(data) and data[pos] != 0xFF:
+            pos += 1
+        while pos < len(data) and data[pos] == 0xFF:
+            pos += 1
+        if pos >= len(data):
+            raise ValueError("no SOF marker found in JPEG")
+        marker = data[pos]
+        pos += 1
+        if pos + 2 > len(data):
+            raise ValueError("truncated JPEG segment length")
+        length = struct.unpack(">H", data[pos:pos + 2])[0]
+        pos += 2
+        if marker in (0xC0, 0xC1, 0xC2):  # SOF0, SOF1, SOF2
+            if pos + 5 > len(data):
+                raise ValueError("truncated SOF segment")
+            height, width = struct.unpack(">xHH", data[pos:pos + 5])
+            return width, height
+        # Skip this segment (length includes its own 2 bytes).
+        pos += length - 2
 
 
 def main():
@@ -76,7 +80,9 @@ def main():
                   f"source sha256 {source_digest}", file=sys.stderr)
             return 1
         print("verify ok: sha256 matches source")
-        width, height = jpeg_dimensions(dest)
+        with open(dest, "rb") as f:
+            written_data = f.read()
+        width, height = image_dimensions(written_data)
         if (width, height) != (1024, 1024):
             print(f"verify failed: dimensions {width}x{height} != 1024x1024",
                   file=sys.stderr)
